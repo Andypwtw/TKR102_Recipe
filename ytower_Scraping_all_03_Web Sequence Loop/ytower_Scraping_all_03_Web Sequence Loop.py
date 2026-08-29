@@ -6,7 +6,6 @@ import sqlite3
 import time
 import pandas as pd
 import requests
-import schedule
 from bs4 import BeautifulSoup
 
 
@@ -17,8 +16,6 @@ from bs4 import BeautifulSoup
 DB_FILE = "ytower_recipes.db"
 
 CHECKPOINT_FILE = "progress_checkpoint.json"
-FIRST_RUN_FLAG = "first_run_completed.flag"
-
 OUTPUT_CSV = "ytower_seq_recipes.csv"
 OUTPUT_JSON = "ytower_seq_recipes.json"
 
@@ -36,9 +33,6 @@ COOLDOWN_SUCCESS_COUNT = 50
 
 # HTTP timeout
 REQUEST_TIMEOUT = 20
-
-# 每 7 天執行
-SCHEDULE_DAYS = 7
 
 # 最大 SEQ
 MAX_SEQ_NUMBER = 5000
@@ -1098,194 +1092,59 @@ def crawl_prefix(
 # ============================================================
 
 def run_sequence_crawler():
+    """
+    執行一次完整的 SEQ 爬蟲流程。
 
-    # ========================================================
-    # 讀取 checkpoint
-    # ========================================================
+    執行模式：
+    - 沒有 checkpoint：從每個 Prefix 的 1 開始。
+    - 有 checkpoint：從最後找到的位置往前回溯 BACKTRACK_COUNT 後繼續。
+    - 不再由程式內建「每 7 天」排程；需要更新時直接重新執行本程式即可。
+    """
 
     checkpoint = load_checkpoint()
 
-    # ========================================================
-    # 判斷是否已完成第一次全量掃描
-    #
-    # 注意：
-    # first_run_completed.flag 只代表：
-    # 「第一次完整掃描已經完成」
-    #
-    # 它不代表：
-    # 「以前有沒有跑過」
-    # ========================================================
-
-    first_run_completed = os.path.exists(
-        FIRST_RUN_FLAG
-    )
-
-    # --------------------------------------------------------
-    # 如果沒有完成旗標，但已經有 checkpoint
-    #
-    # 代表：
-    # 第一次全量掃描曾經開始
-    # 但中途被 Ctrl+C / 關閉 / 異常中斷
-    #
-    # 此時必須從 checkpoint 繼續。
-    # --------------------------------------------------------
-
-    has_checkpoint = bool(
-        checkpoint
-    )
-
-    if first_run_completed:
-
-        mode_text = (
-            "【定期執行 - 只追蹤新增食譜】"
-        )
-
-    elif has_checkpoint:
-
-        mode_text = (
-            "【首次全量掃描 - 從中斷點繼續】"
-        )
-
-    else:
-
-        mode_text = (
-            "【首次執行 - 從頭開始全量掃描】"
-        )
-
-    print(
-        "\n" + "=" * 70
-    )
-
-    print(
-        "🚀 YTOWER SEQ 食譜爬蟲"
-    )
-
-    print(
-        mode_text
-    )
-
-    print(
-        f"時間："
-        f"{time.strftime('%Y-%m-%d %H:%M:%S')}"
-    )
-
-    print(
-        "=" * 70
-    )
-
-    # ========================================================
-    # SQLite
-    # ========================================================
+    print("\n" + "=" * 70)
+    print("🚀 YTOWER SEQ 食譜爬蟲")
+    print("【單次執行模式】")
+    print(f"時間：{time.strftime('%Y-%m-%d %H:%M:%S')}")
+    print("=" * 70)
 
     conn = get_db_connection()
 
-    # ========================================================
-    # 啟動時先檢查 CSV / JSON
-    # ========================================================
-
-    repair_export_files(
-        conn
-    )
-
-    # ========================================================
-    # HTTP Session
-    # ========================================================
-
-    session = requests.Session()
-
-    session.headers.update(
-        {
-            "User-Agent": (
-                "Mozilla/5.0 "
-                "(Windows NT 10.0; Win64; x64) "
-                "AppleWebKit/537.36 "
-                "(KHTML, like Gecko) "
-                "Chrome/120.0.0.0 "
-                "Safari/537.36"
-            ),
-            "Referer": (
-                "https://www.ytower.com.tw/"
-            ),
-        }
-    )
-
-    # ========================================================
-    # Prefix
-    # ========================================================
-
-    prefixes = generate_prefixes(
-        letters="ABCDEFGHI",
-        num1_range=(1, 10),
-    )
-
-    total_new = 0
-
-    # ========================================================
-    # 記錄這次是否完整跑完所有 Prefix
-    # ========================================================
-
-    full_scan_completed = True
-
     try:
+        # 啟動時先修復 / 補齊 CSV、JSON
+        repair_export_files(conn)
 
-        # =====================================================
-        # 逐 Prefix 執行
-        # =====================================================
+        session = requests.Session()
+        session.headers.update({
+            "User-Agent": (
+                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                "AppleWebKit/537.36 (KHTML, like Gecko) "
+                "Chrome/120.0.0.0 Safari/537.36"
+            ),
+            "Referer": "https://www.ytower.com.tw/",
+        })
 
+        prefixes = generate_prefixes(
+            letters="ABCDEFGHI",
+            num1_range=(1, 10),
+        )
+
+        total_new = 0
+
+        # 逐 Prefix 執行；checkpoint 只負責「記住跑到哪裡」
         for prefix in prefixes:
-
-            # -------------------------------------------------
-            # ★ 最重要的判斷
-            #
-            # 只要 checkpoint 裡面有這個 Prefix，
-            # 就從 checkpoint 繼續。
-            #
-            # 完全不看 first_run_completed。
-            # -------------------------------------------------
-
             if prefix in checkpoint:
-
-                last_found = checkpoint[
-                    prefix
-                ]
-
-                start_num = max(
-                    1,
-                    last_found
-                    - BACKTRACK_COUNT,
-                )
+                last_found = checkpoint[prefix]
+                start_num = max(1, last_found - BACKTRACK_COUNT)
 
                 print(
                     f"\n📍 [{prefix}] "
-                    f"讀取 checkpoint："
-                    f"{last_found}"
+                    f"checkpoint={last_found} → 從 {start_num} 繼續"
                 )
-
-                print(
-                    f"   → 從 {start_num} "
-                    f"開始繼續"
-                )
-
             else:
-
-                # -------------------------------------------------
-                # 這個 Prefix 從來沒有跑過
-                # -------------------------------------------------
-
                 start_num = 1
-
-                print(
-                    f"\n🆕 [{prefix}] "
-                    "沒有 checkpoint"
-                )
-
-                print(
-                    "   → 從 1 開始"
-                )
-
-            # -------------------------------------------------
-            # 執行 Prefix
-            # -------------------------------------------------
+                print(f"\n🆕 [{prefix}] 沒有 checkpoint → 從 1 開始")
 
             new_count = crawl_prefix(
                 prefix=prefix,
@@ -1296,191 +1155,51 @@ def run_sequence_crawler():
             )
 
             total_new += new_count
-
             conn.commit()
 
-        # =====================================================
-        # 所有 Prefix 都走完
-        # =====================================================
-
+        # 所有 Prefix 完成後再做一次最終同步
         conn.commit()
+        save_checkpoint(checkpoint)
+        sync_export_files(conn)
 
-        save_checkpoint(
-            checkpoint
-        )
-
-        # =====================================================
-        # 最後同步 CSV / JSON
-        # =====================================================
-
-        sync_export_files(
-            conn
-        )
-
-        # =====================================================
-        # 如果原本尚未完成第一次全量掃描
-        #
-        # 現在所有 Prefix 都完成
-        #
-        # 才建立 first_run_completed.flag
-        # =====================================================
-
-        if not first_run_completed:
-
-            with open(
-                FIRST_RUN_FLAG,
-                "w",
-                encoding="utf-8",
-            ) as f:
-
-                f.write(
-                    "First run completed at "
-                    f"{time.strftime('%Y-%m-%d %H:%M:%S')}"
-                )
-
-            print(
-                "\n🎉 第一次全量掃描正式完成！"
-            )
-
-            print(
-                "📌 下一次啟動將進入"
-                "「每 7 天只追蹤新增」模式。"
-            )
-
-        else:
-
-            print(
-                "\n✓ 本次定期更新完成。"
-            )
+        print("\n🎉 本次完整爬取流程完成。")
+        print(f"🆕 本次新增：{total_new:,} 筆")
+        print("📌 下次直接重新執行程式即可從 checkpoint 繼續。")
 
     except KeyboardInterrupt:
-
-        # =====================================================
-        # Ctrl+C
-        # =====================================================
-
-        full_scan_completed = False
-
-        print(
-            "\n\n"
-            "⚠️ 收到 Ctrl+C，中止爬蟲。"
-        )
-
-        print(
-            "💾 正在保存目前進度..."
-        )
-
-        # -----------------------------------------------------
-        # SQLite
-        # -----------------------------------------------------
+        print("\n\n⚠️ 收到 Ctrl+C，中止爬蟲。")
+        print("💾 正在保存目前進度...")
 
         conn.commit()
+        save_checkpoint(checkpoint)
+        sync_export_files(conn)
 
-        # -----------------------------------------------------
-        # checkpoint
-        # -----------------------------------------------------
-
-        save_checkpoint(
-            checkpoint
-        )
-
-        # -----------------------------------------------------
-        # CSV / JSON
-        # -----------------------------------------------------
-
-        sync_export_files(
-            conn
-        )
-
-        print(
-            "\n✓ 目前進度已保存。"
-        )
-
-        print(
-            "✓ 下次重新啟動會從 checkpoint 繼續。"
-        )
-
-        print(
-            "✓ 不會重新從頭掃描。"
-        )
+        print("\n✓ 目前進度已保存。")
+        print("✓ 下次重新啟動會從 checkpoint 繼續。")
 
     except Exception as e:
-
-        # =====================================================
-        # 發生錯誤
-        # =====================================================
-
-        full_scan_completed = False
-
-        print(
-            f"\n❌ 發生錯誤：{e}"
-        )
-
-        print(
-            "💾 正在保存目前進度..."
-        )
-
-        # -----------------------------------------------------
-        # SQLite
-        # -----------------------------------------------------
+        print(f"\n❌ 發生錯誤：{e}")
+        print("💾 正在保存目前進度...")
 
         conn.commit()
+        save_checkpoint(checkpoint)
+        sync_export_files(conn)
 
-        # -----------------------------------------------------
-        # checkpoint
-        # -----------------------------------------------------
-
-        save_checkpoint(
-            checkpoint
-        )
-
-        # -----------------------------------------------------
-        # CSV / JSON
-        # -----------------------------------------------------
-
-        sync_export_files(
-            conn
-        )
-
-        print(
-            "✓ checkpoint 已保存。"
-        )
-
-        print(
-            "✓ 下次重新啟動會從中斷位置繼續。"
-        )
-
+        print("✓ checkpoint 已保存。")
+        print("✓ 下次重新啟動會從中斷位置繼續。")
         raise
 
     finally:
-
         conn.commit()
-
         conn.close()
 
-        session.close()
+        # session 可能尚未建立（例如 SQLite 初始化失敗）
+        if "session" in locals():
+            session.close()
 
-    # ========================================================
-    # 任務結束
-    # ========================================================
-
-    print(
-        "\n" + "=" * 70
-    )
-
-    print(
-        f"[{time.strftime('%Y-%m-%d %H:%M:%S')}] "
-        "本次任務結束"
-    )
-
-    print(
-        f"🆕 本次新增：{total_new:,} 筆"
-    )
-
-    print(
-        "=" * 70
-    )
-
+    print("\n" + "=" * 70)
+    print(f"[{time.strftime('%Y-%m-%d %H:%M:%S')}] 本次任務結束")
+    print("=" * 70)
 
 
 # ============================================================
@@ -1489,67 +1208,23 @@ def run_sequence_crawler():
 
 if __name__ == "__main__":
 
-    print(
-        "=" * 60
-    )
-
-    print(
-        "YTOWER SEQ 食譜爬蟲"
-    )
-
-    print(
-        "首次：完整掃描"
-    )
-
-    print(
-        "後續：每 7 天追蹤新增"
-    )
-
-    print(
-        "SEQ：保留網站 3 位 / 4 位格式"
-    )
-
+    print("=" * 60)
+    print("YTOWER SEQ 食譜爬蟲")
+    print("執行方式：手動啟動一次，完成後程式結束")
+    print("SEQ：保留網站 3 位 / 4 位格式")
     print(
         f"連續 {MAX_NOT_FOUND_LIMIT} 筆不存在"
         " → 暫停該 Prefix"
     )
-
     print(
-        f"下次回溯 {BACKTRACK_COUNT} 筆"
+        f"下次從 checkpoint 回溯 {BACKTRACK_COUNT} 筆"
     )
-
     print(
         f"每新增 {SAVE_BATCH_SIZE} 筆"
         " → CSV / JSON 同步"
     )
+    print("=" * 60)
 
-    print(
-        "=" * 60
-    )
-
-    # --------------------------------------------------------
-    # 立即執行
-    # --------------------------------------------------------
-
+    # 單次執行；不再在程式內常駐等待或每 7 天自動執行
     run_sequence_crawler()
 
-    # --------------------------------------------------------
-    # 每 7 天
-    # --------------------------------------------------------
-
-    schedule.every(
-        SCHEDULE_DAYS
-    ).days.do(
-        run_sequence_crawler
-    )
-
-    print(
-        f"⏰ 已設定每 "
-        f"{SCHEDULE_DAYS} 天執行一次。"
-    )
-
-    while True:
-
-        schedule.run_pending()
-
-        time.sleep(60)
